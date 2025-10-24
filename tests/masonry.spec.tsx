@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
-import MasonryDynamic, { PRESET_CARDS, evaluateEquation, tokenizeEquation, markdownToHtml, Card } from "../src/MasonryDynamic";
+import { Card, evaluateEquation, markdownToHtml, tokenizeEquation } from "../src/core";
+import MasonryDynamic from "../src/MasonryDynamic";
 
 vi.mock("masonry-layout", () => ({
   default: class MockMasonry {

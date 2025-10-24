@@ -1,4 +1,4 @@
-# MCP Tools — Cards
+# MCP Tools - Cards
 
 Transport: JSON-RPC over WebSocket at `/mcp`  
 Content-Type: application/json
@@ -31,7 +31,7 @@ Returns: `{ "card": Card }`
 Params: `{ "id": int }`
 
 ### cards.move
-Params: `{ "id": int, "to": int }` — 1-based target order
+Params: `{ "id": int, "to": int }` - 1-based target order
 
 ### cards.swap
 Params: `{ "a": int, "b": int }`
@@ -50,3 +50,11 @@ Params: `{ "id": int, "zoom": float }` (0.1..2.0)
 
 ### cards.maximize
 Params: `{ "id": int, "maximized": bool }`
+
+### commands.run
+Params: `{ "command": str }`  
+Returns: `{ "ok": bool, "msg": str, "cards"?: [Card] }`  
+Executes a console command (same grammar as the in-app command bar). Successful mutations broadcast `events.boardUpdated` to all connected clients.
+
+> Summaries are required when card content is created or modified. Supply a short `summary` string in `cards.create`, `cards.update`, `cards.setContent`, or include it in the `commands.run` flow so every card keeps an up-to-date digest.
+

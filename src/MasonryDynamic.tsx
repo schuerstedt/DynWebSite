@@ -1,205 +1,20 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Masonry from "masonry-layout";
+import {
+  Card,
+  MAX_H,
+  MAX_W,
+  buildInitialCards,
+  clamp,
+  evaluateEquation,
+  prettySize,
+} from "./core";
+import { runCommand } from "./core/commands";
+import { BoardClient } from "./api/boardClient";
 
 /**
  * Masonry Dynamic Card System -- v5 (HTML & Markdown-aware equations)
  */
-
-export const clamp = (n: number, min: number, max: number) => Math.max(min, Math.min(max, n));
-export const MAX_W = 4;
-export const MAX_H = 24;
-
-export function parseSize(str: string) {
-  const m = String(str).trim().toLowerCase().match(/^(\d+)x(\d+)$/);
-  if (!m) return null;
-  return { w: parseInt(m[1], 10), h: parseInt(m[2], 10) };
-}
-export const prettySize = (w: number, h: number) => `${w}x${h}`;
-export const escapeHTML = (s: string) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;");
-
-export function isPollinationsText(url: string) {
-  try { const u = new URL(url); return u.hostname.endsWith("text.pollinations.ai"); } catch { return false; }
-}
-function isWrappedFnToken(token: string, name: string) {
-  const m = token.match(new RegExp(`^${name}\\((.*)\\)$`, 'i'));
-  return m ? m[1].trim() : null;
-}
-export function markdownToHtml(src: string) {
-  const esc = (s: string) => escapeHTML(s);
-  const lines = String(src).replace(/\r\n?/g,'\n').split('\n');
-  const out: string[] = [];
-  let inList = false as boolean, listType: "ul"|"ol"|null = null;
-  const flushList = () => { if (inList) { out.push(`</${listType}>`); inList=false; listType=null; } };
-  const flushP = (buf: string[]) => { if (buf.length) { out.push(`<p>${buf.join(' ')}</p>`); buf.length = 0; } };
-  let pbuf: string[] = [];
-  let fenceLang: string | null = null;
-  let fenceBuf: string[] = [];
-
-  const flushFence = () => {
-    if (fenceLang === null) return;
-    const raw = fenceBuf.join('\n');
-    const langLower = fenceLang.toLowerCase();
-    if (langLower === "html" || langLower === "htm") {
-      out.push(raw);
-    } else {
-      const code = esc(raw);
-      const langClass = fenceLang ? ` class="lang-${fenceLang}"` : "";
-      out.push(`<pre><code${langClass}>${code}</code></pre>`);
-    }
-    fenceLang = null;
-    fenceBuf = [];
-  };
-
-  for (const rawLine of lines) {
-    const fenceMatch = rawLine.match(/^```(\w+)?\s*$/);
-    if (fenceMatch) {
-      if (fenceLang === null) {
-        flushP(pbuf);
-        flushList();
-        fenceLang = fenceMatch[1] ?? "";
-        fenceBuf = [];
-      } else {
-        flushFence();
-      }
-      continue;
-    }
-    if (fenceLang !== null) {
-      fenceBuf.push(rawLine);
-      continue;
-    }
-
-    const line = rawLine.trim();
-    if (!line) {
-      flushP(pbuf);
-      flushList();
-      continue;
-    }
-
-    const hm = line.match(/^(#{1,3})\s+(.*)$/);
-    if (hm) {
-      flushP(pbuf);
-      flushList();
-      const level = hm[1].length;
-      out.push(`<h${level}>${esc(hm[2])}</h${level}>`);
-      continue;
-    }
-    let lm: RegExpMatchArray | null = line.match(/^[-*]\s+(.*)$/);
-    let ordered=false;
-    if (!lm) {
-      lm = line.match(/^(\d+)\.\s+(.*)$/);
-      ordered=!!lm;
-    }
-    if (lm) {
-      flushP(pbuf);
-      if (!inList) {
-        listType = ordered ? 'ol' : 'ul';
-        out.push(`<${listType}>`);
-        inList=true;
-      }
-      const itemContent = esc(ordered ? lm[2] : lm[1]);
-      out.push(`<li>${itemContent}</li>`);
-      continue;
-    }
-    let s = esc(line).replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>').replace(/\*(.+?)\*/g,'<em>$1</em>').replace(/`([^`]+)`/g,'<code>$1</code>');
-    pbuf.push(s);
-  }
-  flushFence();
-  flushP(pbuf);
-  flushList();
-  return out.join('');
-}
-export const isImageTagLiteral = (s: string) => /^<img\b[\s\S]*?>$/i.test(s.trim());
-
-export function tokenizeEquation(expr: string) {
-  const out: string[] = [];
-  let buf = "";
-  let inQuotes = false;
-  let parenDepth = 0;
-  let escapeNext = false;
-  for (const ch of expr) {
-    if (escapeNext) {
-      buf += ch;
-      escapeNext = false;
-      continue;
-    }
-    if (ch === "\\" && inQuotes) {
-      escapeNext = true;
-      buf += ch;
-      continue;
-    }
-    if (ch === '"' ) {
-      inQuotes = !inQuotes;
-      buf += ch;
-      continue;
-    }
-    if (!inQuotes) {
-      if (ch === '(') parenDepth += 1;
-      else if (ch === ')' && parenDepth > 0) parenDepth -= 1;
-      if (ch === '+' && parenDepth === 0) {
-        const token = buf.trim();
-        if (token) out.push(token);
-        buf = "";
-        continue;
-      }
-    }
-    buf += ch;
-  }
-  const last = buf.trim();
-  if (last) out.push(last);
-  return out;
-}
-
-function snapshotCardHTML(card: Card) {
-  const title = escapeHTML(card.title);
-  if (card.mode === "sketch") return `<div><strong>${title}</strong><div style="margin-top:6px;height:64px;border:2px dashed #999;border-radius:8px"></div></div>`;
-  if (card.mode === "html") return card.html || "";
-  if (card.mode === "iframe") { const safe = card.src ? escapeHTML(card.src) : ""; return `<div><strong>${title}</strong><div style="margin-top:6px">[iframe: ${safe}]</div></div>`; }
-  return `<div><strong>${title}</strong></div>`;
-}
-
-function unwrapHtmlFence(content: string) {
-  const match = content.match(/```html\s*[\r\n]+([\s\S]*?)```/i);
-  if (match) return match[1].trim();
-  return content;
-}
-
-export async function evaluateEquation(expr: string, cards: Card[]) {
-  const trimmed = expr.trim();
-  const mQuoted = trimmed.match(/^"([\s\S]*)"$/);
-  if (mQuoted) return `<div>${escapeHTML(mQuoted[1])}</div>`;
-  const parts = tokenizeEquation(trimmed);
-  let html = "";
-  for (const part of parts) {
-    const htmlUrl = isWrappedFnToken(part, 'html');
-    if (htmlUrl) { try { const res = await fetch(htmlUrl); const txt = await res.text(); html += unwrapHtmlFence(txt); } catch { html += `<em>(failed to fetch HTML)</em>`; } continue; }
-    const mdUrl = isWrappedFnToken(part, 'md') || isWrappedFnToken(part, 'markdown');
-    if (mdUrl) { try { const res = await fetch(mdUrl); const txt = await res.text(); html += markdownToHtml(txt); } catch { html += `<em>(failed to fetch Markdown)</em>`; } continue; }
-    const mCard = part.match(/^card\s+(\d+)$/i);
-    if (mCard) { const id = parseInt(mCard[1],10); const c = cards.find(x=>x.id===id); html += c ? snapshotCardHTML(c) : `<em>(missing card ${id})</em>`; continue; }
-    if (/^https?:\/\//i.test(part) && isPollinationsText(part)) { try { const res = await fetch(part); const txt = await res.text(); const looksHtml = /^[\s\n]*</.test(txt); html += looksHtml ? txt : markdownToHtml(txt); } catch { html += `<em>(failed to fetch text)</em>`; } continue; }
-    if (isImageTagLiteral(part)) { html += part; continue; }
-    html += `<span>${escapeHTML(part)}</span>`;
-  }
-  return html || "<em>(empty)</em>";
-}
-
-export type CardMode = "sketch" | "html" | "iframe" | "equation";
-export interface Card { id: number; title: string; w: number; h: number; mode: CardMode; html?: string; src?: string; }
-
-export const PRESET_CARDS: Card[] = [
-  { id: 1, title: "Negotiation Map", w: 2, h: 2, mode: "sketch" },
-  { id: 2, title: "BATNA & ZOPA", w: 1, h: 2, mode: "sketch" },
-  { id: 3, title: "Anchoring", w: 1, h: 1, mode: "sketch" },
-  { id: 4, title: "Framing", w: 1, h: 1, mode: "sketch" },
-  { id: 5, title: "Active Listening", w: 1, h: 1, mode: "sketch" },
-  { id: 6, title: "Mirroring & Labeling", w: 1, h: 1, mode: "sketch" },
-  { id: 7, title: "Questions", w: 1, h: 1, mode: "sketch" },
-  { id: 8, title: "Concessions", w: 1, h: 1, mode: "sketch" },
-  { id: 9, title: "Packages", w: 1, h: 1, mode: "sketch" },
-  { id: 10, title: "Standards", w: 1, h: 1, mode: "sketch" },
-  { id: 11, title: "Closing", w: 1, h: 1, mode: "sketch" },
-  { id: 12, title: "Ethics", w: 1, h: 1, mode: "sketch" },
-];
 
 function CardView({ card }: { card: Card }) {
   const w = clamp(card.w, 1, MAX_W);
@@ -257,9 +72,33 @@ function Console({ onCommand, examples }:{ onCommand: (cmd:string)=>Promise<{ok:
 }
 
 export default function MasonryDynamic(){
-  const [cards,setCards] = useState<Card[]>(PRESET_CARDS);
+  const isTest = import.meta.env.MODE === "test";
+  const preferServer =
+    !isTest &&
+    (typeof window !== "undefined" &&
+      window.localStorage.getItem("masonry-mode") === "server") ||
+    (!isTest && import.meta.env.VITE_USE_SERVER === "true");
+  const apiBase =
+    (typeof window !== "undefined" && (window as any).__MASONRY_API_BASE) ||
+    import.meta.env.VITE_API_BASE ||
+    "http://localhost:8787";
+
+  const [cards,setCards] = useState<Card[]>(() =>
+    buildInitialCards().map((card) => ({
+      ...card,
+      html: card.html,
+      src: card.src,
+    }))
+  );
+  const [mode, setMode] = useState<"local" | "server">(
+    preferServer ? "server" : "local"
+  );
+  const [serverStatus, setServerStatus] = useState<
+    "idle" | "connecting" | "online" | "error"
+  >("idle");
   const gridRef = useRef<HTMLDivElement|null>(null);
   const msnryRef = useRef<any>(null);
+  const clientRef = useRef<BoardClient | null>(null);
 
   useEffect(()=>{
     if(!gridRef.current) return;
@@ -276,90 +115,79 @@ export default function MasonryDynamic(){
     return ()=> clearTimeout(t);
   }, [cards]);
 
+  const connectServer = useCallback(async () => {
+    setServerStatus("connecting");
+    try {
+      const client = new BoardClient(apiBase);
+      await client.connect();
+      clientRef.current = client;
+      const remoteCards = await client.fetchBoard();
+      setCards(remoteCards);
+      setServerStatus("online");
+    } catch (error) {
+      console.error("Server connection failed", error);
+      setServerStatus("error");
+      setMode("local");
+      clientRef.current?.dispose();
+      clientRef.current = null;
+    }
+  }, [apiBase]);
+
+  useEffect(() => {
+    if (mode === "server") {
+      let unsub: (() => void) | null = null;
+      connectServer()
+        .then(() => {
+          if (clientRef.current) {
+            unsub = clientRef.current.subscribe((remoteCards) => {
+              setCards(remoteCards);
+            });
+          }
+        })
+        .catch(() => {
+          // handled in connectServer
+        });
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem("masonry-mode", "server");
+      }
+      return () => {
+        unsub?.();
+        clientRef.current?.dispose();
+        clientRef.current = null;
+        setServerStatus("idle");
+      };
+    }
+    clientRef.current?.dispose();
+    clientRef.current = null;
+    setServerStatus("idle");
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem("masonry-mode", "local");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode]);
+
   const onCommand = async (raw:string) => {
-    const text = String(raw).trim();
-    const lower = text.toLowerCase().replace(/\s+/g," ");
-    if(!lower) return {ok:false,msg:"Empty command"};
-    if(lower==="help") return { ok:true, msg: "make|move|swap|shuffle|content|change. Examples: change card 1 to \"Hello\" - change card 1 to html(https://example.com/in%20html) - change card 1 to md(https://example.com/markdown) - change card 1 to card 2 + <img ...> - change card 1 to https://text.pollinations.ai/..." };
-    if(lower==="shuffle"){ setCards(arr=>{ const cp=[...arr]; for(let i=cp.length-1;i>0;i--){ const j=Math.floor(Math.random()*(i+1)); [cp[i],cp[j]]=[cp[j],cp[i]]; } return cp;}); return {ok:true,msg:"Shuffled"}; }
-    let m = text.match(/^change\s+card\s+(\d+)\s+to\s+([\s\S]+)$/i);
-    if(m){
-      const id=parseInt(m[1],10);
-      if(!cards.some(c=>c.id===id)) return {ok:false,msg:`Card ${id} not found`};
-      const expr=m[2];
-      try{
-        const html = await evaluateEquation(expr, cards);
-        setCards(arr=>arr.map(c=>c.id===id?{...c,mode:"equation",html,src:undefined}:c));
-        return {ok:true,msg:`Card ${id} content updated`};
-      } catch {
-        return {ok:false,msg:"Failed to evaluate equation"};
+    if (mode === "server") {
+      const client = clientRef.current;
+      if (!client) {
+        return { ok: false, msg: "Server not connected" };
+      }
+      try {
+        const result = await client.runCommand(raw);
+        if (result.cards) setCards(result.cards);
+        return { ok: result.ok, msg: result.msg };
+      } catch (error) {
+        return { ok: false, msg: (error as Error).message || "Server error" };
       }
     }
-    m = text.match(/^content\s+card\s+(\d+)\s+html\s+([\s\S]+)$/i);
-    if(m){
-      const id=parseInt(m[1],10);
-      if(!cards.some(c=>c.id===id)) return {ok:false,msg:`Card ${id} not found`};
-      const html=m[2];
-      setCards(arr=>arr.map(c=>c.id===id?{...c,mode:"html",html,src:undefined}:c));
-      return {ok:true,msg:`HTML set on card ${id}`};
-    }
-    m = text.match(/^content\s+card\s+(\d+)\s+iframe\s+(\S+)$/i);
-    if(m){
-      const id=parseInt(m[1],10);
-      if(!cards.some(c=>c.id===id)) return {ok:false,msg:`Card ${id} not found`};
-      const url=m[2];
-      setCards(arr=>arr.map(c=>c.id===id?{...c,mode:"iframe",src:url,html:undefined}:c));
-      return {ok:true,msg:`iFrame set on card ${id}`};
-    }
-    m = lower.match(/^content card (\d+) clear$/);
-    if(m){
-      const id=parseInt(m[1],10);
-      if(!cards.some(c=>c.id===id)) return {ok:false,msg:`Card ${id} not found`};
-      setCards(arr=>arr.map(c=>c.id===id?{...c,mode:"sketch",html:undefined,src:undefined}:c));
-      return {ok:true,msg:`Cleared content on card ${id}`};
-    }
-    m = lower.match(/^make card (\d+) (\d+x\d+)$/);
-    if(m){
-      const id=parseInt(m[1],10);
-      if(!cards.some(c=>c.id===id)) return {ok:false,msg:`Card ${id} not found`};
-      const sz=parseSize(m[2]);
-      if(!sz) return {ok:false,msg:"Invalid size syntax"};
-      const W=clamp(sz.w,1,MAX_W), H=clamp(sz.h,1,MAX_H);
-      setCards(arr=>arr.map(c=>c.id===id?{...c,w:W,h:H}:c));
-      return {ok:true,msg:`Card ${id} -> ${W}x${H}`};
-    }
-    m = lower.match(/^move card (\d+) to (\d+)$/);
-    if(m){
-      const id=parseInt(m[1],10);
-      if(!cards.some(c=>c.id===id)) return {ok:false,msg:`Card ${id} not found`};
-      const pos=Math.max(1, Math.min(cards.length, parseInt(m[2],10)))-1;
-      setCards(arr=>{
-        const idx=arr.findIndex(c=>c.id===id);
-        if(idx===-1) return arr;
-        const cp=[...arr];
-        const [it]=cp.splice(idx,1);
-        cp.splice(pos,0,it);
-        return cp;
-      });
-      return {ok:true,msg:`Moved card ${id} to ${pos+1}`};
-    }
-    m = lower.match(/^swap card (\d+) and (\d+)$/);
-    if(m){
-      const a=parseInt(m[1],10), b=parseInt(m[2],10);
-      if(a===b) return {ok:false,msg:"Provide two different card ids"};
-      const hasA = cards.some(c=>c.id===a);
-      const hasB = cards.some(c=>c.id===b);
-      if(!hasA || !hasB) return {ok:false,msg:`Missing card ${!hasA ? a : b}`};
-      setCards(arr=>{
-        const ia=arr.findIndex(c=>c.id===a), ib=arr.findIndex(c=>c.id===b);
-        if(ia===-1||ib===-1) return arr;
-        const cp=[...arr];
-        [cp[ia],cp[ib]]=[cp[ib],cp[ia]];
-        return cp;
-      });
-      return {ok:true,msg:`Swapped ${a} <-> ${b}`};
-    }
-    return {ok:false,msg:"Unknown command. Type 'help' for syntax."};
+
+    const result = await runCommand({
+      command: raw,
+      cards,
+      evaluator: evaluateEquation,
+    });
+    if (result.cards) setCards(result.cards);
+    return { ok: result.ok, msg: result.msg };
   };
 
   const examples = useMemo(()=>[
@@ -379,6 +207,22 @@ export default function MasonryDynamic(){
     <div className="page">
       <h1 className="title">Masonry Dynamic Card System</h1>
       <p className="subtitle">Compose content with equations (cards + text + images). Layout remains fixed; overflow scrolls.</p>
+      <div className="mode-bar">
+        <span>Mode:</span>
+        <button
+          className={`mode-toggle ${mode}`}
+          onClick={()=>setMode((prev)=> (prev === "local" ? "server" : "local"))}
+        >
+          {mode === "server" ? "Server" : "Local"}
+        </button>
+        {mode === "server" && (
+          <span className={`mode-status ${serverStatus}`}>
+            {serverStatus === "connecting" && "Connecting..."}
+            {serverStatus === "online" && "Connected"}
+            {serverStatus === "error" && "Server unavailable"}
+          </span>
+        )}
+      </div>
       <Console onCommand={onCommand} examples={examples} />
       <div className="grid" ref={gridRef as any}>
         <div className="grid-sizer" />
@@ -386,9 +230,17 @@ export default function MasonryDynamic(){
         {cards.map(c=>(<CardView key={c.id} card={c} />))}
       </div>
       <style>{`
-        .page { max-width: 1100px; margin: 0 auto; padding: 24px; }
+        .page { width: 100%; max-width: none; margin: 0; padding: 24px; box-sizing: border-box; }
         .title { font-size: 22px; font-weight: 700; }
         .subtitle { margin-top: 4px; color: #475569; }
+        .mode-bar { display: flex; align-items: center; gap: 12px; margin: 12px 0; }
+        .mode-bar span { font-size: 13px; color: #475569; }
+        .mode-toggle { padding: 6px 12px; border-radius: 8px; border: 1px solid rgba(15,23,42,.2); background: #f8fafc; font-size: 12px; cursor: pointer; }
+        .mode-toggle.server { background: #e0f2fe; border-color: rgba(14,165,233,.4); }
+        .mode-status { font-size: 12px; }
+        .mode-status.connecting { color: #c2410c; }
+        .mode-status.online { color: #047857; }
+        .mode-status.error { color: #b91c1c; }
         .console { margin: 16px 0 24px; border: 1px solid rgba(0,0,0,.08); background: #fff; border-radius: 12px; box-shadow: 0 2px 10px rgba(0,0,0,.04); }
         .console-input { display: flex; gap: 8px; padding: 12px; border-bottom: 1px dashed rgba(0,0,0,.08); }
         .console-input input { flex: 1; padding: 10px 12px; border: 1px solid rgba(0,0,0,.15); border-radius: 8px; font-size: 14px; }
@@ -400,7 +252,7 @@ export default function MasonryDynamic(){
         .log-line .user { color: #0f172a; font-weight: 600; }
         .log-line .resp.ok { color: #047857; }
         .log-line .resp.err { color: #b91c1c; }
-        .grid { margin: 0 auto; }
+        .grid { margin: 0; width: 100%; }
         .grid-sizer, .grid-item { width: 25%; }
         .gutter-sizer { width: 16px; }
         .grid-item { margin-bottom: 16px; }
